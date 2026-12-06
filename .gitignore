@@ -1,0 +1,15 @@
+downloads/
+__pycache__/
+.venv/
+node_modules/
+backend/jobs.sqlite3
+backend/jobs.sqlite3-shm
+backend/jobs.sqlite3-wal
+*.pyc
+.pytest_cache/
+dist/
+*.tsbuildinfo
+*.log
+.env
+.env.*
+.DS_Store

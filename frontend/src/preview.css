@@ -1,0 +1,14 @@
+/* ===== per-site players + timeline-aware trim ===== */
+.player-top.portrait{aspect-ratio:auto;height:min(560px,78vh);background:var(--surface2)}
+.player-top.portrait iframe{left:50%;width:min(100%,380px);transform:translateX(-50%)}
+.player-note.soft{background:#0a0d14b0}
+.local-tag.soft{background:#0e1119d9;color:#fff}
+.range{overflow:visible}
+.playhead{position:absolute;top:2px;bottom:2px;width:2px;margin-left:-1px;background:#fff;border-radius:2px;box-shadow:0 0 0 1px #0007;pointer-events:none;z-index:2}
+.mark-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:10px 0 2px}
+.mark-row button{border:1px solid var(--line);background:var(--surface);color:var(--text);border-radius:7px;padding:7px 10px;font:600 11px 'DM Sans',sans-serif;cursor:pointer}
+.mark-row button:hover:not(:disabled){border-color:var(--accent)}
+.mark-row button:disabled{opacity:.5;cursor:default}
+.mark-row .now{font:600 13px 'DM Mono',monospace}
+.trim-hint{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px;font-size:11px;color:var(--muted);line-height:1.45}
+.trim-hint .progress{flex:1 1 100%}
