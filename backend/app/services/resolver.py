@@ -6,9 +6,37 @@ import yt_dlp
 
 from ..core.config import settings
 from ..core.security import UrlError, normalize_url
+from .transcripts import caption_tracks
 
 _cache: dict[str, tuple[float, dict]] = {}
 STD_HEIGHTS = (2160, 1440, 1080, 720, 480, 360, 240, 144)
+
+
+def _audio_tracks(info: dict) -> list[dict[str, Any]]:
+    """Return available audio-only tracks with language info."""
+    tracks: dict[str, dict[str, Any]] = {}
+    for f in info.get("formats", []):
+        # Only consider audio-only formats (no video)
+        if f.get("vcodec") not in (None, "none"):
+            continue
+        if f.get("acodec") in (None, "none"):
+            continue
+        lang = f.get("language") or f.get("alang") or "und"
+        # Normalize language code
+        lang = lang.lower()
+        # Prefer higher bitrate for the same language
+        abr = f.get("abr") or 0
+        if lang not in tracks or abr > tracks[lang].get("abr", 0):
+            tracks[lang] = {
+                "code": lang,
+                "label": lang.upper(),
+                "abr": abr,
+                "acodec": f.get("acodec"),
+                "ext": f.get("ext"),
+                "format_id": f.get("format_id"),
+            }
+    # Sort: prefer english first, then by bitrate desc
+    return sorted(tracks.values(), key=lambda t: (t["code"] != "en", -t.get("abr", 0)))[:50]
 
 
 def _qualities(info: dict) -> list[int]:
@@ -45,6 +73,8 @@ def _shape(info: dict, url: str) -> dict[str, Any]:
             info = entries[0]
     duration = info.get("duration")
     platform = (info.get("extractor_key") or "web").replace("Youtube", "YouTube").replace("Tiktok", "TikTok")
+    live_status = info.get("live_status") or ("is_live" if info.get("is_live") else None)
+    is_live = bool(info.get("is_live")) or live_status == "is_live"
     return {
         "url": url,
         "id": info.get("id"),
@@ -58,8 +88,12 @@ def _shape(info: dict, url: str) -> dict[str, Any]:
         "audio_bitrates": [128, 192, 320],
         "max_duration": settings.max_duration_sec,
         "too_long": bool(duration and duration > settings.max_duration_sec),
-        "is_live": bool(info.get("is_live")),
+        "is_live": is_live,
+        "is_upcoming": live_status == "is_upcoming",
+        "live_status": live_status,
         "preview_url": _preview_url(info),
+        "transcript_languages": caption_tracks(info),
+        "audio_tracks": _audio_tracks(info),
     }
 
 
@@ -74,9 +108,22 @@ def resolve(raw_url: str) -> dict[str, Any]:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as e:
         msg = str(e)
-        if "login" in msg.lower() or "private" in msg.lower() or "cookies" in msg.lower():
+        low = msg.lower()
+        if any(term in low for term in ("login", "private", "cookies", "sign in", "confirm you're not a bot", "age-restricted")):
             raise UrlError("This video is private or needs a login, so it can't be fetched.")
-        raise UrlError("Could not read this link. Check that the video is public.")
+        if "live event will begin" in low or "has not started" in low:
+            raise UrlError("This livestream has not started yet. Try again after it begins.")
+        if "429" in low or "too many requests" in low:
+            raise UrlError("The platform is rate-limiting requests. Wait a few minutes and try again.")
+        if "not available in your country" in low or "geo-restricted" in low:
+            raise UrlError("This video is not available in your region.")
+        _cache.pop(url, None)
+        raise UrlError("Could not read this link right now. It may be unavailable or require access.")
+    except Exception as e:
+        _cache.pop(url, None)
+        raise UrlError("Could not read this link right now. Check your connection and try again.") from e
     data = _shape(info, url)
-    _cache[url] = (time.time(), data)
+    # Live status changes quickly; never reuse cached metadata for live events.
+    if not data["is_live"] and not data["is_upcoming"]:
+        _cache[url] = (time.time(), data)
     return data

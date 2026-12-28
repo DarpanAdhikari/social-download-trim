@@ -5,6 +5,7 @@ from app.core import security
 from app.core.security import UrlError, unwrap_url, host_allowed, normalize_url
 from app.services import downloader, resolver
 from app.services.downloader import DownloadRequest, parse_time, validate_trim, safe_name, build_opts
+from app import main as api_main
 
 
 def test_unwrap_plain_and_missing_scheme():
@@ -58,7 +59,7 @@ def test_safe_name():
     assert re.fullmatch(r"song_\d{6}_clip_0m10s-end\.mp3", safe_name("Song", "mp3", 10, None))
 
 def test_build_opts_mp4_and_mp3_and_clip():
-    r = DownloadRequest("u", "mp4", 720, 5, 15, 100)
+    r = DownloadRequest("https://www.youtube.com/watch?v=abc", "mp4", 720, 5, 15, 100)
     o = build_opts(r, "x.%(ext)s")
     assert "height<=720" in o["format"] and o["merge_output_format"] == "mp4"
     assert o["force_keyframes_at_cuts"] and "download_ranges" in o
@@ -79,10 +80,93 @@ def test_resolver_uses_short_side_for_portrait():
     d = resolver._shape(info, "https://www.tiktok.com/@a/video/1")
     assert d["qualities"][0] == 1080
 
+def test_resolver_marks_live_and_upcoming_without_losing_status():
+    live = resolver._shape({"id": "a", "is_live": True, "live_status": "is_live", "extractor_key": "Youtube", "formats": []}, "https://youtu.be/a")
+    upcoming = resolver._shape({"id": "b", "live_status": "is_upcoming", "extractor_key": "Youtube", "formats": []}, "https://youtu.be/b")
+    assert live["is_live"] and not live["is_upcoming"] and live["live_status"] == "is_live"
+    assert upcoming["is_upcoming"] and not upcoming["is_live"]
+
+def test_active_live_job_is_allowed_and_upcoming_is_rejected(monkeypatch):
+    submitted = {}
+    def fake_submit(req, *args, **kwargs):
+        submitted["request"] = req
+        return {"id": "job"}
+    monkeypatch.setattr(api_main, "resolve", lambda url: {
+        "url": url, "title": "Live", "duration": 4 * 3600, "too_long": True,
+        "is_live": True, "is_upcoming": False, "platform": "YouTube",
+    })
+    monkeypatch.setattr(api_main.jobs, "submit", fake_submit)
+    monkeypatch.setattr(api_main.jobs, "public", lambda row: row)
+    result = api_main.create_job(api_main.JobBody(url="https://youtu.be/live", kind="mp4", quality=720))
+    assert result["id"] == "job" and submitted["request"].url == "https://youtu.be/live"
+
+    monkeypatch.setattr(api_main, "resolve", lambda url: {"url": url, "is_live": False, "is_upcoming": True})
+    with pytest.raises(api_main.HTTPException) as exc:
+        api_main.create_job(api_main.JobBody(url="https://youtu.be/upcoming"))
+    assert "has not started" in str(exc.value.detail)
+
 def test_build_opts_best_quality_and_portrait_filter():
     assert build_opts(DownloadRequest("u", "mp4", 0), "x")["format"] == "bv*+ba/b"
-    portrait = build_opts(DownloadRequest("u", "mp4", 720), "x")["format"]
+    portrait = build_opts(DownloadRequest("https://www.youtube.com/watch?v=abc", "mp4", 720), "x")["format"]
     assert "width<=720" in portrait and "height<=720" in portrait
+
+def test_build_opts_selected_audio_language_is_a_constraint():
+    opts = build_opts(DownloadRequest("https://www.youtube.com/watch?v=abc", "mp4", 1080, audio_language="hi"), "x")
+    assert "bv[height<=1080]" in opts["format"]
+    assert "+ba[language^=hi]" in opts["format"]
+    assert "/bv*+ba" not in opts["format"]
+    assert "format_sort" not in opts
+
+    audio = build_opts(DownloadRequest("https://www.youtube.com/watch?v=abc", "mp3", 192, audio_language="hi"), "x")
+    assert audio["format"] == "ba[language^=hi]"
+
+    en_us = build_opts(DownloadRequest("https://www.youtube.com/watch?v=abc", "mp4", 720, audio_language="en-us"), "x")
+    assert "ba[language^=en-US]" in en_us["format"]
+    english_mp3 = build_opts(DownloadRequest("https://www.youtube.com/watch?v=abc", "mp3", 192, audio_language="en-us"), "x")
+    assert english_mp3["format"] == "ba[language^=en-US]"
+
+def test_unknown_audio_language_does_not_filter_formats():
+    mp3 = build_opts(DownloadRequest("https://www.facebook.com/reel/123", "mp3", 192, audio_language="und"), "x")
+    assert mp3["format"] == "bestaudio/best"
+    mp4 = build_opts(DownloadRequest("https://www.facebook.com/reel/123", "mp4", 720, audio_language="und"), "x")
+    assert "width<=720" in mp4["format"] and "height<=720" in mp4["format"]
+    assert mp4["format"].endswith("/bv*+ba/b")
+
+def test_h264_transcode_failure_keeps_source_mp4(tmp_path, monkeypatch):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"valid merged source")
+    pp = downloader.ForceH264PP()
+    def fail(*args, **kwargs):
+        raise downloader.PostProcessingError("encoder failed")
+    monkeypatch.setattr(pp, "run_ffmpeg", fail)
+    files, info = pp.run({"filepath": str(source), "ext": "mp4"})
+    assert files == [] and info["filepath"] == str(source) and info["ext"] == "mp4"
+    assert source.read_bytes() == b"valid merged source"
+    assert not Path(str(source) + ".h264.mp4").exists()
+
+def test_build_opts_rejects_invalid_audio_language():
+    with pytest.raises(UrlError):
+        build_opts(DownloadRequest("https://www.youtube.com/watch?v=abc", "mp4", 1080, audio_language="hi]/ba"), "x")
+
+def test_friendly_format_not_available_is_site_neutral():
+    msg = downloader._friendly("[facebook] abc: Requested format is not available. Use --list-formats for a list of available formats")
+    assert "Facebook" not in msg and "YouTube" not in msg and "still processing" not in msg
+
+def test_is_post_live(monkeypatch):
+    class FakeYDL:
+        payload = {"live_status": "post_live"}
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def extract_info(self, url, download=False, process=False):
+            assert download is False and process is False
+            return self.payload
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYDL)
+    assert downloader._is_post_live("https://youtu.be/abc")
+    FakeYDL.payload = {"live_status": "was_live"}
+    assert not downloader._is_post_live("https://youtu.be/abc")
+    FakeYDL.payload = {"_type": "playlist", "entries": [None, {"live_status": "post_live"}]}
+    assert downloader._is_post_live("https://youtu.be/abc")
 
 # ---- end-to-end against a local file (no internet): real yt-dlp + ffmpeg, mp4 clip and mp3 clip ----
 @pytest.fixture()

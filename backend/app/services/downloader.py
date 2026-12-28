@@ -39,7 +39,16 @@ class ForceH264PP(FFmpegPostProcessor):
             '-y',  # overwrite
         ]
         
-        self.run_ffmpeg(filepath, temp_path, opts)
+        try:
+            self.run_ffmpeg(filepath, temp_path, opts)
+        except PostProcessingError as exc:
+            # The merged source is already a valid MP4. Keep it when the
+            # optional browser-compatibility transcode fails (common with
+            # resource-heavy AV1 sources) instead of failing the download.
+            Path(temp_path).unlink(missing_ok=True)
+            log.warning("H.264 conversion failed; keeping downloaded MP4: %s", exc)
+            info['ext'] = 'mp4'
+            return [], info
         
         # Replace original with transcoded file
         import os
@@ -69,6 +78,7 @@ class DownloadRequest:
     start: Optional[float] = None     # seconds, None = from the beginning
     end: Optional[float] = None       # seconds, None = to the end
     duration: Optional[float] = None  # source length if known (from resolve), used to validate the clip
+    audio_language: Optional[str] = None  # preferred audio language code (e.g., 'en', 'es')
 
 
 def parse_time(value) -> Optional[float]:
@@ -135,25 +145,50 @@ def build_opts(req: DownloadRequest, outtmpl: str, hook: Optional[Callable] = No
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 20,
-        "retries": 3,
+        "retries": 5,
+        "fragment_retries": 10,
+        "extractor_retries": 3,
+        "file_access_retries": 3,
         "max_filesize": settings.max_filesize_mb * 1024 * 1024,
         "restrictfilenames": True,
         "concurrent_fragment_downloads": 4,
     }
     if hook:
         opts["progress_hooks"] = [hook]
+
+    # A language is a constraint on the selected audio stream, not a sort hint.
+    # Sorting can still choose a different language when yt-dlp combines streams.
+    audio_language = (req.audio_language or "").strip()
+    if audio_language and not re.fullmatch(r"[a-zA-Z0-9-]{1,32}", audio_language):
+        raise UrlError("Choose a valid audio language.")
+    # `und` means the extractor could not identify the stream's language. It
+    # must not become a strict yt-dlp language filter, which would reject it.
+    if audio_language.lower() == "und":
+        audio_language = ""
+    # yt-dlp's format language filter is case-sensitive (YouTube reports e.g.
+    # en-US), while the UI and stored language codes are commonly lowercase.
+    if audio_language:
+        parts = audio_language.split("-")
+        audio_language = "-".join([parts[0].lower(), *(part.upper() for part in parts[1:])])
+    audio_selector = f"ba[language^={audio_language}]" if audio_language else "ba"
+
     if req.kind == "mp4":
         h = int(req.quality)
         if relaxed or h <= 0:
-            opts["format"] = BEST_ANY
+            opts["format"] = f"bv+{audio_selector}" if audio_language else BEST_ANY
         else:
-            # Quality means the SHORT side (portrait 720x1280 is "720p"), so try height<=h, then width<=h.
-            # Prefer H.264 (avc1) for compatibility, but accept AV1 / VP9 / HEVC: many sites now serve those only.
+            # Quality means the short side, so check both dimensions for
+            # portrait video. Use the same safe fallback chain on every site;
+            # extractors often expose only one combined format instead of DASH.
             def chain(dim: str) -> str:
                 f = f"[{dim}<={h}]"
-                return (f"bv*{f}[vcodec^=avc1]+ba[acodec^=mp4a]/bv*{f}[vcodec^=av01]+ba/bv*{f}[vcodec^=vp9]+ba/"
-                        f"bv*{f}[vcodec^=hev1]+ba/bv*{f}[vcodec^=hvc1]+ba/bv*{f}+ba/b{f}")
-            opts["format"] = f"{chain('height')}/{chain('width')}/{BEST_ANY}"
+                if audio_language:
+                    return f"bv{f}+{audio_selector}"
+                return f"bv*{f}+ba/b{f}"
+            fallback = "" if audio_language else f"/{BEST_ANY}"
+            opts["format"] = f"{chain('height')}/{chain('width')}{fallback}"
+        if not audio_language:
+            opts["format_sort"] = ["abr", "height", "width"]
         opts["merge_output_format"] = "mp4"
         # Force H.264 video + AAC audio for maximum browser compatibility.
         # This transcodes non-H.264 codecs (AV1, VP9, HEVC) to H.264.
@@ -161,7 +196,10 @@ def build_opts(req: DownloadRequest, outtmpl: str, hook: Optional[Callable] = No
             {"key": "ForceH264"},
         ] + (opts.get("postprocessors") or [])
     else:
-        opts["format"] = "bestaudio/best"
+        # Keep the selected language strict for MP3 as well.
+        opts["format"] = audio_selector if audio_language else "bestaudio/best"
+        if not audio_language:
+            opts["format_sort"] = ["abr", "height", "width"]
         opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": str(int(req.quality))}]
     s, e = validate_trim(req.start, req.end, req.duration)
     if s is not None or e is not None:
@@ -178,13 +216,39 @@ def _friendly(msg: str) -> str:
         return f"File is larger than the {settings.max_filesize_mb} MB limit. Try a lower quality or trim a clip."
     if "sign in" in low or "login" in low or "cookies" in low or "private" in low:
         return "This video needs a login or is private, so it can't be downloaded."
+    if "confirm you're not a bot" in low or "not a robot" in low or "age-restricted" in low:
+        return "The platform requires an authenticated session for this video."
+    if "not available in your country" in low or "geo-restricted" in low or ("region" in low and "blocked" in low):
+        return "This video is not available in your region."
+    if "live event will begin" in low or "has not started" in low:
+        return "This livestream has not started yet. Try again after it begins."
     if "403" in low or "forbidden" in low:
         return "The website refused the download (403). Update yt-dlp (pip install -U yt-dlp) and try again."
     if "429" in low or "too many requests" in low:
         return "The website is rate-limiting us. Wait a few minutes and try again."
+    if "requested format is not available" in low:
+        return "The platform did not expose a downloadable format for this request. Try another quality or audio/video option."
+    if "timed out" in low or "connection reset" in low or "temporary failure" in low or "unable to download api page" in low:
+        return "The platform connection failed temporarily. Please try again."
+    if "conversion failed" in low or "postprocessing" in low:
+        return "The media downloaded, but FFmpeg could not finish converting it. Try another format or quality."
     if "unavailable" in low or "removed" in low or "not available" in low:
         return "This video is unavailable (removed, region-locked or private)."
     return "Download failed: " + msg[:200]
+
+
+def _is_post_live(url: str) -> bool:
+    """True when a livestream just ended and YouTube is still processing it (formats are not ready yet)."""
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 10}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False, process=False) or {}
+        if info.get("_type") == "playlist" and info.get("entries"):
+            info = next((e for e in info["entries"] if e), {}) or {}
+        return info.get("live_status") == "post_live"
+    except Exception:
+        log.debug("post-live check failed for %s", url, exc_info=True)
+        return False
 
 
 def download(req: DownloadRequest, workdir: Path | None = None, progress: Optional[Callable[[dict], None]] = None) -> tuple[Path, str]:
@@ -244,6 +308,8 @@ def download(req: DownloadRequest, workdir: Path | None = None, progress: Option
     except yt_dlp.utils.DownloadError as e:
         cleanup()
         log.warning("download failed for %s: %s", url, e)
+        if "requested format is not available" in str(e).lower() and _is_post_live(url):
+            raise UrlError("This livestream just ended and YouTube is still processing it. Wait a few minutes, then try again.") from e
         raise UrlError(_friendly(str(e).replace("ERROR: ", "")))
     except Exception:
         cleanup()

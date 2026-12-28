@@ -7,6 +7,7 @@ Highlights:
 - Trim controls with a live playhead: set Start or End from the current video position, then preview the clip before downloading.
 - Carousel selection, per-item saving, and ZIP download.
 - Download progress with speed/ETA, cancel, and automatic file saving when a job finishes.
+- Preview and download free site-provided transcripts, with timed-line highlighting and seeking where the player supports it.
 - Remote media is streamed through a safe proxy with Range support, so CDN-locked thumbnails and videos still preview.
 
 ## Run locally

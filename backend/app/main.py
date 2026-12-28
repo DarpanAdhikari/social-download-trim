@@ -21,6 +21,7 @@ from .services import gallery_jobs, jobs, media
 from .services.downloader import MP3_BITRATES, MP4_QUALITIES, DownloadRequest, parse_time, validate_trim
 from .services.gallery import GalleryInfo, is_gallery_url, is_photo_post, resolve_gallery
 from .services.resolver import resolve
+from .services.transcripts import fetch_transcript
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 log = logging.getLogger("ev.api")
@@ -80,6 +81,12 @@ class JobBody(BaseModel):
     start: str | float | None = None
     end: str | float | None = None
     preview: bool = False                 # small throw-away copy used only to scrub/trim in the page (hidden from Downloads)
+    audio_language: str | None = None     # preferred audio language code (e.g., 'en', 'es')
+
+
+class TranscriptBody(BaseModel):
+    url: str = Field(min_length=1, max_length=10000)
+    language: str = Field(min_length=1, max_length=32)
 
 
 class GalleryJobBody(BaseModel):
@@ -106,7 +113,7 @@ def _gallery_to_dict(g: GalleryInfo) -> dict:
         "url": g.post_url, "id": g.post_id, "title": g.title,
         "thumbnail": g.items[0].display_url if g.items else None,
         "duration": None, "uploader": g.fullname or g.username, "platform": g.platform,
-        "qualities": [], "audio_bitrates": [], "max_duration": settings.max_duration_sec, "too_long": False, "is_live": False,
+        "qualities": [], "audio_bitrates": [], "max_duration": settings.max_duration_sec, "too_long": False, "is_live": False, "is_upcoming": False, "live_status": None,
         "is_gallery": True, "gallery_type": g.type,
         "gallery_items": [
             {"index": i.index, "media_id": i.media_id, "url": i.url, "display_url": i.display_url, "width": i.width, "height": i.height,
@@ -192,6 +199,14 @@ def resolve_link(body: ResolveBody):
     return {"items": items, "errors": errors}
 
 
+@app.post("/api/transcript")
+def get_transcript(body: TranscriptBody):
+    try:
+        return fetch_transcript(body.url, body.language)
+    except UrlError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 # ---------------------------------------------------------------- video / audio jobs
 @app.post("/api/jobs", status_code=202)
 def create_job(body: JobBody):
@@ -199,18 +214,19 @@ def create_job(body: JobBody):
         raise HTTPException(400, "Format must be mp4 or mp3.")
     try:
         info = resolve(body.url)
-        if info.get("is_live"):
-            raise UrlError("Live streams cannot be downloaded.")
-        if info.get("too_long"):
-            raise UrlError(f"Video is longer than the {settings.max_duration_sec // 60} minute limit.")
+        if info.get("is_upcoming"):
+            raise UrlError("This livestream has not started yet. Try again after it begins.")
         quality = body.quality if body.quality is not None else (720 if body.kind == "mp4" else 192)
         if body.kind == "mp4" and quality != 0 and quality not in MP4_QUALITIES:
             raise UrlError("That video quality is not available.")
         if body.kind == "mp3" and quality not in MP3_BITRATES:
             raise UrlError("MP3 quality must be 128, 192 or 320 kbps.")
         start, end = parse_time(body.start), parse_time(body.end)
-        validate_trim(start, end, info.get("duration"))      # reject bad clip ranges now, not after queueing
-        job = jobs.submit(DownloadRequest(info["url"], body.kind, quality, start, end, info.get("duration")), info.get("title", ""),
+        start, end = validate_trim(start, end, info.get("duration"))
+        # Keep the full-source limit while allowing bounded clips from longer videos.
+        if info.get("too_long") and start is None and end is None and not info.get("is_live"):
+            raise UrlError(f"Video is longer than the {settings.max_duration_sec // 60} minute limit. Select a clip to download.")
+        job = jobs.submit(DownloadRequest(info["url"], body.kind, quality, start, end, info.get("duration"), body.audio_language), info.get("title", ""),
                           {"url": body.url, "thumbnail": info.get("thumbnail"), "platform": info.get("platform"), "duration": info.get("duration")}, preview=body.preview)
         return jobs.public(job)
     except UrlError as exc:
